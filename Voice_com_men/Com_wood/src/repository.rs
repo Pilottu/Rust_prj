@@ -278,6 +278,30 @@ CONSTRAINT DF_CommandBindings_Active DEFAULT (1) WITH VALUES;
 
 IF COL_LENGTH(N'dbo.CommandResults', N'ValueText') IS NULL
 ALTER TABLE dbo.CommandResults ADD ValueText NVARCHAR(256) NULL;
+IF COL_LENGTH(N'dbo.CommandBindings', N'Role') IS NULL
+ALTER TABLE dbo.CommandBindings ADD [Role] NVARCHAR(8) NOT NULL
+CONSTRAINT DF_CommandBindings_Role DEFAULT (N'single') WITH VALUES;
+
+IF COL_LENGTH(N'dbo.CommandBindings', N'ResultKey') IS NULL
+ALTER TABLE dbo.CommandBindings ADD ResultKey NVARCHAR(128) NOT NULL
+CONSTRAINT DF_CommandBindings_ResultKey DEFAULT (N'') WITH VALUES;
+
+IF COL_LENGTH(N'dbo.CommandBindings', N'PairMode') IS NULL
+ALTER TABLE dbo.CommandBindings ADD PairMode NVARCHAR(8) NOT NULL
+CONSTRAINT DF_CommandBindings_PairMode DEFAULT (N'auto') WITH VALUES;
+
+IF COL_LENGTH(N'dbo.CommandResults', N'ValueMode') IS NULL
+ALTER TABLE dbo.CommandResults ADD ValueMode NVARCHAR(8) NOT NULL
+CONSTRAINT DF_CommandResults_ValueMode DEFAULT (N'bit') WITH VALUES;
+
+IF OBJECT_ID(N'dbo.CommandPairs', N'U') IS NULL
+CREATE TABLE dbo.CommandPairs (
+    Id INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    [Plus] NVARCHAR(64) NOT NULL,
+    [Minus] NVARCHAR(64) NOT NULL,
+    [Label] NVARCHAR(64) NOT NULL,
+    [Kind] NVARCHAR(8) NOT NULL CONSTRAINT DF_CommandPairs_Kind DEFAULT (N'bit')
+);
 IF OBJECT_ID(N'dbo.CommandVocab', N'U') IS NULL
     CREATE TABLE dbo.CommandVocab (
         Stem NVARCHAR(100) NOT NULL,
@@ -992,12 +1016,40 @@ pub fn save_persisted_state(state: &AppState) {
         Err(_) => crate::historian::log("ERROR", "Не удалось получить SQL-соединение"),
     }
 }
-pub struct TagRowData {
+pub struct SavedBinding {
+    pub vtype: i32,
+    pub active: bool,
+    pub role: String,
+    pub result_key: String,
+    pub split: bool,
+}
+
+pub struct TagSource {
     pub cmd_key: String,
     pub phrase: String,
-    pub active: bool,
-    /// 0 = bit, 1 = num, 2 = text
+    pub has_slot: bool,
+    pub binding: Option<SavedBinding>,
+}
+
+pub struct PairDef {
+    pub plus: String,
+    pub minus: String,
+    pub label: String,
+    /// true — пара «+/-» (приращение), false — «вкл/выкл» (бит).
+    pub num: bool,
+}
+
+pub struct TagBinding {
+    pub cmd_key: String,
+    pub tag_name: String,
     pub vtype: i32,
+    pub active: bool,
+    /// "single", "pos" или "neg".
+    pub role: &'static str,
+    pub result_key: String,
+    pub split: bool,
+    /// "bit", "set", "delta" или "text".
+    pub value_mode: &'static str,
 }
 
 fn vtype_to_str(vtype: i32) -> &'static str {
@@ -1017,17 +1069,64 @@ fn vtype_from_str(value: &str) -> Option<i32> {
     }
 }
 
-/// Имя тега из текста команды: KEPServer не любит точки, кавычки и "_" в начале.
-fn tag_name_from_phrase(phrase: &str) -> String {
-    let cleaned: String = phrase
-        .chars()
-        .map(|c| if matches!(c, '.' | '"' | '\\' | '/') { ' ' } else { c })
-        .collect();
-    let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    joined.trim_start_matches('_').chars().take(256).collect()
+const DEFAULT_PAIRS: [(&str, &str, &str, &str); 12] = [
+    ("включить", "выключить", "вкл / выкл", "bit"),
+    ("включить", "отключить", "вкл / выкл", "bit"),
+    ("открыть", "закрыть", "откр / закр", "bit"),
+    ("увеличить", "уменьшить", "+ / -", "num"),
+    ("прибавить", "убавить", "+ / -", "num"),
+    ("поднять", "опустить", "вверх / вниз", "bit"),
+    ("запереть", "отпереть", "замок", "bit"),
+    ("заблокировать", "разблокировать", "блок / разблок", "bit"),
+    ("зажечь", "погасить", "свет", "bit"),
+    ("запустить", "остановить", "пуск / стоп", "bit"),
+    ("заглушить", "разглушить", "звук", "bit"),
+    ("нагреть", "охладить", "нагрев / охлажд", "bit"),
+];
+
+/// Пары команд из dbo.CommandPairs (если таблица пуста — заполняется стандартным набором).
+pub fn load_pair_defs() -> Result<Vec<PairDef>, Box<dyn Error>> {
+    let Some(connection) = CONNECTION.get() else {
+        return Err("SQL connection is not initialized".into());
+    };
+    let connection = connection
+        .lock()
+        .map_err(|_| "SQL connection lock poisoned")?;
+
+    let mut count = 0;
+    if let Some(mut cursor) = connection.execute("SELECT COUNT(*) FROM dbo.CommandPairs", ())? {
+        if let Some(mut row) = cursor.next_row()? {
+            count = read_i32(&mut row, 1)?;
+        }
+    }
+    if count == 0 {
+        for (plus, minus, label, kind) in DEFAULT_PAIRS {
+            let (p, m, l, k) = (bind_text(plus), bind_text(minus), bind_text(label), bind_text(kind));
+            connection.execute(
+                "INSERT INTO dbo.CommandPairs ([Plus], [Minus], [Label], [Kind]) VALUES (?, ?, ?, ?)",
+                (&p, &m, &l, &k),
+            )?;
+        }
+    }
+
+    let mut defs = Vec::new();
+    if let Some(mut cursor) = connection.execute(
+        "SELECT [Plus], [Minus], [Label], [Kind] FROM dbo.CommandPairs ORDER BY Id",
+        (),
+    )? {
+        while let Some(mut row) = cursor.next_row()? {
+            let plus = read_string(&mut row, 1)?;
+            let minus = read_string(&mut row, 2)?;
+            let label = read_string(&mut row, 3)?;
+            let kind = read_string(&mut row, 4)?;
+            defs.push(PairDef { plus, minus, label, num: kind.trim().eq_ignore_ascii_case("num") });
+        }
+    }
+    Ok(defs)
 }
 
-pub fn load_tag_rows() -> Result<Vec<TagRowData>, Box<dyn Error>> {
+/// Команды 0-го ранга из пула вместе с уже сохранёнными привязками.
+pub fn load_tag_sources() -> Result<Vec<TagSource>, Box<dyn Error>> {
     let Some(connection) = CONNECTION.get() else {
         return Err("SQL connection is not initialized".into());
     };
@@ -1038,12 +1137,12 @@ pub fn load_tag_rows() -> Result<Vec<TagRowData>, Box<dyn Error>> {
     if let Some(mut cursor) = connection.execute(
         "SELECT p.CmdKey, MIN(p.Vozmozhnie), MAX(CAST(p.HasSlot AS INT)), \
                 MAX(CASE WHEN b.CmdKey IS NULL THEN 0 ELSE 1 END), \
-                ISNULL(MAX(b.ValueType), N''), ISNULL(MAX(CAST(b.Active AS INT)), 1) \
+                ISNULL(MAX(b.ValueType), N''), ISNULL(MAX(CAST(b.Active AS INT)), 1), \
+                ISNULL(MAX(b.[Role]), N''), ISNULL(MAX(b.ResultKey), N''), ISNULL(MAX(b.PairMode), N'auto') \
          FROM dbo.CommandPool AS p \
          LEFT JOIN dbo.CommandBindings AS b ON b.CmdKey = p.CmdKey \
          WHERE p.Rang = 0 \
-         GROUP BY p.CmdKey \
-         ORDER BY MIN(p.Vozmozhnie)",
+         GROUP BY p.CmdKey",
         (),
     )? {
         while let Some(mut row) = cursor.next_row()? {
@@ -1053,21 +1152,26 @@ pub fn load_tag_rows() -> Result<Vec<TagRowData>, Box<dyn Error>> {
             let has_binding = read_i32(&mut row, 4)? != 0;
             let saved_type = read_string(&mut row, 5)?;
             let active = read_i32(&mut row, 6)? != 0;
-            let vtype = if has_binding {
-                vtype_from_str(&saved_type).unwrap_or(0)
-            } else if has_slot {
-                1
-            } else {
-                0
-            };
-            rows.push(TagRowData { cmd_key, phrase, active, vtype });
+            let role = read_string(&mut row, 7)?;
+            let result_key = read_string(&mut row, 8)?;
+            let pair_mode = read_string(&mut row, 9)?;
+            let binding = has_binding.then(|| SavedBinding {
+                vtype: vtype_from_str(&saved_type).unwrap_or(0),
+                active,
+                role: role.trim().to_lowercase(),
+                result_key,
+                split: pair_mode.trim().eq_ignore_ascii_case("split"),
+            });
+            rows.push(TagSource { cmd_key, phrase, has_slot, binding });
         }
     }
     Ok(rows)
 }
 
-pub fn save_tag_rows(rows: &[TagRowData]) -> Result<(usize, usize), Box<dyn Error>> {
-    if rows.is_empty() {
+/// Сохраняет привязки и строки результатов (одна строка результата на тег, для пары — общая).
+/// Возвращает (тегов всего, тегов в работе).
+pub fn save_tag_bindings(items: &[TagBinding]) -> Result<(usize, usize), Box<dyn Error>> {
+    if items.is_empty() {
         return Ok((0, 0));
     }
     let Some(connection) = CONNECTION.get() else {
@@ -1078,45 +1182,57 @@ pub fn save_tag_rows(rows: &[TagRowData]) -> Result<(usize, usize), Box<dyn Erro
         .map_err(|_| "SQL connection lock poisoned")?;
     connection.set_autocommit(false)?;
     let result = (|| -> Result<(usize, usize), Box<dyn Error>> {
-        let mut active_count = 0;
-        for row in rows {
-            let key = bind_text(&row.cmd_key);
-            let tag = bind_text(&tag_name_from_phrase(&row.phrase));
-            let vtype = bind_text(vtype_to_str(row.vtype));
-            let active = i32::from(row.active);
+        let (mut tags, mut active_tags) = (0, 0);
+        for item in items {
+            let key = bind_text(&item.cmd_key);
+            let tag = bind_text(&item.tag_name);
+            let vtype = bind_text(vtype_to_str(item.vtype));
+            let role = bind_text(item.role);
+            let result_key = bind_text(&item.result_key);
+            let pair_mode = bind_text(if item.split { "split" } else { "auto" });
+            let active = i32::from(item.active);
 
-            // Сменился тип — старые значения теряют смысл.
+            connection.execute("DELETE FROM dbo.CommandBindings WHERE CmdKey = ?", (&key,))?;
             connection.execute(
-                "IF EXISTS (SELECT 1 FROM dbo.CommandBindings WHERE CmdKey = ? AND ValueType <> ?) \
-                 UPDATE dbo.CommandResults SET ValueBit = NULL, ValueNum = NULL, ValueText = NULL WHERE CmdKey = ?",
-                (&key, &vtype, &key),
+                "INSERT INTO dbo.CommandBindings (CmdKey, TagName, ValueType, Active, [Role], ResultKey, PairMode) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (&key, &tag, &vtype, &active, &role, &result_key, &pair_mode),
             )?;
-            // TagName при повторном сохранении не трогаем (его могут править вручную).
-            connection.execute(
-                "UPDATE dbo.CommandBindings SET ValueType = ?, Active = ?, UpdatedAt = SYSUTCDATETIME() WHERE CmdKey = ?; \
-                 IF @@ROWCOUNT = 0 INSERT INTO dbo.CommandBindings (CmdKey, TagName, ValueType, Active) VALUES (?, ?, ?, ?)",
-                (&vtype, &active, &key, &key, &tag, &vtype, &active),
-            )?;
-            if row.active {
-                active_count += 1;
-                connection.execute(
-                    "IF NOT EXISTS (SELECT 1 FROM dbo.CommandResults WHERE CmdKey = ?) \
-                     INSERT INTO dbo.CommandResults (CmdKey, TagName) SELECT CmdKey, TagName FROM dbo.CommandBindings WHERE CmdKey = ?; \
-                     UPDATE r SET r.TagName = b.TagName FROM dbo.CommandResults AS r \
-                     JOIN dbo.CommandBindings AS b ON b.CmdKey = r.CmdKey WHERE r.CmdKey = ? AND r.TagName <> b.TagName",
-                    (&key, &key, &key),
-                )?;
-            } else {
-                connection.execute("DELETE FROM dbo.CommandResults WHERE CmdKey = ?", (&key,))?;
+
+            if item.role != "neg" {
+                tags += 1;
+                if item.active {
+                    active_tags += 1;
+                    let mode = bind_text(item.value_mode);
+                    // Сменился вид значения — старые значения теряют смысл.
+                    connection.execute(
+                        "IF EXISTS (SELECT 1 FROM dbo.CommandResults WHERE CmdKey = ? AND ValueMode <> ?) \
+                         UPDATE dbo.CommandResults SET ValueBit = NULL, ValueNum = NULL, ValueText = NULL, ValueMode = ? WHERE CmdKey = ?",
+                        (&result_key, &mode, &mode, &result_key),
+                    )?;
+                    connection.execute(
+                        "IF NOT EXISTS (SELECT 1 FROM dbo.CommandResults WHERE CmdKey = ?) \
+                         INSERT INTO dbo.CommandResults (CmdKey, TagName, ValueMode) VALUES (?, ?, ?)",
+                        (&result_key, &result_key, &tag, &mode),
+                    )?;
+                    connection.execute(
+                        "UPDATE dbo.CommandResults SET TagName = ?, UpdatedAt = SYSUTCDATETIME() WHERE CmdKey = ? AND TagName <> ?",
+                        (&tag, &result_key, &tag),
+                    )?;
+                }
             }
         }
-        // Команды, которых больше нет в пуле, из таблиц связи убираем.
-        execute(
-            &connection,
-            "DELETE FROM dbo.CommandResults WHERE CmdKey NOT IN (SELECT CmdKey FROM dbo.CommandPool WHERE Rang = 0); \
-             DELETE FROM dbo.CommandBindings WHERE CmdKey NOT IN (SELECT CmdKey FROM dbo.CommandPool WHERE Rang = 0);",
+        // Результаты без «живого» тега (неактивные, старые строки вторых половин пар) убираем.
+        connection.execute(
+            "DELETE FROM dbo.CommandResults WHERE CmdKey NOT IN \
+             (SELECT ResultKey FROM dbo.CommandBindings WHERE Active = 1 AND ResultKey <> N'')",
+            (),
         )?;
-        Ok((rows.len(), active_count))
+        connection.execute(
+            "DELETE FROM dbo.CommandBindings WHERE CmdKey NOT IN (SELECT CmdKey FROM dbo.CommandPool WHERE Rang = 0)",
+            (),
+        )?;
+        Ok((tags, active_tags))
     })();
     match result {
         Ok(counts) => {

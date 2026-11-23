@@ -2,9 +2,12 @@ import { CheckBox, ListView, Button } from "std-widgets.slint";
 
 export struct TagRow {
     cmd_key: string,
+    verb: string,
     phrase: string,
     active: bool,
     vtype: int, // 0 = бит, 1 = число, 2 = текст
+    paired: bool,
+    can_join: bool,
 }
 
 component TypeChip inherits Rectangle {
@@ -31,6 +34,8 @@ export component TagDialog inherits Rectangle {
     in property <[TagRow]> rows;
     in property <string> status;
     callback row_changed(int, bool, int);
+    callback join(int);
+    callback split(int);
     callback save();
     callback close();
 
@@ -38,7 +43,7 @@ export component TagDialog inherits Rectangle {
     TouchArea { }
 
     Rectangle {
-        width: Math.min(980px, root.width - 60px);
+        width: Math.min(1100px, root.width - 60px);
         height: root.height - 100px;
         x: (root.width - self.width) / 2;
         y: 50px;
@@ -57,11 +62,17 @@ export component TagDialog inherits Rectangle {
                 font-size: 16px;
                 font-weight: 700;
             }
+            Text {
+                text: "Пары (вкл/выкл, +/-) показаны одной строкой. «развязать» делит пару, «связать» объединяет строку со следующей.";
+                color: #8a8a95;
+                font-size: 12px;
+            }
 
             ListView {
                 vertical-stretch: 1;
                 for row[i] in root.rows : Rectangle {
                     height: 34px;
+                    background: row.paired ? #26323d : transparent;
                     HorizontalLayout {
                         spacing: 10px;
                         CheckBox {
@@ -69,6 +80,16 @@ export component TagDialog inherits Rectangle {
                             min-width: 110px;
                             checked: row.active;
                             toggled => { root.row_changed(i, self.checked, row.vtype); }
+                        }
+                        Text {
+                            text: row.verb;
+                            min-width: 130px;
+                            max-width: 130px;
+                            color: row.paired ? #7fd1ff : #c8c8d0;
+                            font-size: 13px;
+                            font-weight: row.paired ? 700 : 400;
+                            vertical-alignment: center;
+                            overflow: elide;
                         }
                         Text {
                             text: row.phrase;
@@ -81,6 +102,23 @@ export component TagDialog inherits Rectangle {
                         TypeChip { label: "бит";   selected: row.vtype == 0; picked => { root.row_changed(i, row.active, 0); } }
                         TypeChip { label: "число"; selected: row.vtype == 1; picked => { root.row_changed(i, row.active, 1); } }
                         TypeChip { label: "текст"; selected: row.vtype == 2; picked => { root.row_changed(i, row.active, 2); } }
+                        Rectangle {
+                            width: 92px;
+                            if row.paired : TypeChip {
+                                y: 5px;
+                                width: 88px;
+                                label: "развязать";
+                                selected: false;
+                                picked => { root.split(i); }
+                            }
+                            if row.can_join : TypeChip {
+                                y: 5px;
+                                width: 88px;
+                                label: "связать";
+                                selected: false;
+                                picked => { root.join(i); }
+                            }
+                        }
                     }
                 }
             }

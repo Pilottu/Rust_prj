@@ -45,7 +45,7 @@ voice = "Microsoft Irina Desktop"
 rate = 0
 volume = 100
 confirm = true
-greeting = "Готов."
+greeting = "Слушаю и повинуюсь!"
 answer_window_s = 8.0
 echo_tail_s = 0.4000000059604645
 output_device = "Voicemeeter Input (VB-Audio Voicemeeter VAIO)"
@@ -64,8 +64,8 @@ trusted_connection = true
 
 [wake]
 enabled = true
-words = ["Домовой"]
-window_s = 6.0
+words = ["Хата"]
+window_s = 8.0
 ack = "Слушаю."
 min_engines = 1
 

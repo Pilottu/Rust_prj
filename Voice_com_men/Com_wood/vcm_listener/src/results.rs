@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 
-// Запись принятой команды в dbo.CommandResults: по CmdKey находим привязку
-// (dbo.CommandBindings), пишем значение нужного типа и увеличиваем Seq.
-// OPC-сервер (KEPServerEX, ODBC) опрашивает эту таблицу.
+// Запись принятой команды в dbo.CommandResults. По CmdKey находим привязку
+// (dbo.CommandBindings: Role, ResultKey), по ResultKey — строку результата
+// и её ValueMode (bit / set / delta / text). OPC-сервер опрашивает эту таблицу.
 
 use std::error::Error;
 use std::time::Duration;
@@ -18,35 +18,28 @@ use crate::sql_pool::SqlConfig;
 pub struct OpcConfig {
     /// Писать принятые команды в dbo.CommandResults.
     pub enabled: bool,
-    /// Через сколько секунд вернуть бит из 1 в 0. 0 — не сбрасывать (событие видно по Seq).
+    /// Для одиночной битовой команды («пинок»): через сколько секунд вернуть 1 в 0. 0 — не сбрасывать.
+    /// У пар «вкл/выкл» бит хранит состояние и не сбрасывается.
     pub bit_reset_s: f32,
-    /// Команды, начинающиеся с этих слов, пишут в бит 0 («Выключить Освещение …»), остальные — 1.
-    pub off_words: Vec<String>,
+    /// Приращение для пар «+/-», если число в команде не прозвучало.
+    pub default_step: f32,
 }
 
 impl Default for OpcConfig {
     fn default() -> Self {
-        Self {
-            enabled: true,
-            bit_reset_s: 2.0,
-            off_words: vec!["выключить".to_string(), "отключить".to_string(), "погасить".to_string()],
-        }
+        Self { enabled: true, bit_reset_s: 2.0, default_step: 1.0 }
     }
 }
 
 pub struct Written {
-    /// "bit", "num" или "text".
-    pub value_type: String,
-    /// Для бита: записана единица (true) или ноль (false).
+    /// "bit", "set", "delta" или "text".
+    pub mode: String,
     pub bit_on: bool,
+    /// Одиночный бит: после записи единицы его надо сбросить («пинок»).
+    pub pulse: bool,
+    pub value: Option<f64>,
     pub seq: i64,
-}
-
-/// Команда «выключающая»: её первое слово совпадает с одним из `off_words` (по основе слова).
-pub fn is_off_command(phrase: &str, off_words: &[String]) -> bool {
-    let first = phrase.split_whitespace().next().unwrap_or("");
-    let key = vcm_norm::command_form(first).key;
-    !key.is_empty() && off_words.iter().any(|word| vcm_norm::command_form(word).key == key)
+    pub result_key: String,
 }
 
 /// Строка для вставки в SQL как N'...' (кавычки удваиваются).
@@ -73,13 +66,13 @@ fn read_opt_i64(row: &mut odbc_api::CursorRow<'_>, column: u16) -> Result<Option
     Ok(value.into_opt())
 }
 
-/// Записывает результат команды. `Ok(None)` — привязки нет или команда не «в работе».
+/// Записывает результат команды. `Ok(None)` — привязки нет, команда не «в работе» или нет строки результата.
 pub fn write_result(
     sql: &SqlConfig,
     cmd_key: &str,
     number: Option<u32>,
     phrase: &str,
-    bit_on: bool,
+    default_step: f32,
 ) -> Result<Option<Written>, Box<dyn Error>> {
     let environment = Environment::new()?;
     let connection =
@@ -87,84 +80,121 @@ pub fn write_result(
     // CmdKey — только цифры и дефисы, поэтому обычная строка безопасна.
     let key = cmd_key.into_parameter();
 
-    // Тип и признак «в работе»; строка должна быть и в Bindings, и в Results.
-    let mut value_type = String::new();
-    let mut active = false;
     let mut found = false;
+    let mut active = false;
+    let mut role = String::new();
+    let mut result_key = String::new();
     if let Some(mut cursor) = connection.execute(
-        "SELECT b.ValueType, CAST(b.Active AS INT) FROM dbo.CommandBindings AS b \
-         JOIN dbo.CommandResults AS r ON r.CmdKey = b.CmdKey WHERE b.CmdKey = ?",
+        "SELECT CAST(Active AS INT), [Role], ResultKey FROM dbo.CommandBindings WHERE CmdKey = ?",
         (&key,),
         None,
     )? {
         if let Some(mut row) = cursor.next_row()? {
-            value_type = read_string(&mut row, 1)?.trim().to_lowercase();
-            active = read_opt_i32(&mut row, 2)?.unwrap_or(1) != 0;
+            active = read_opt_i32(&mut row, 1)?.unwrap_or(1) != 0;
+            role = read_string(&mut row, 2)?.trim().to_lowercase();
+            result_key = read_string(&mut row, 3)?;
             found = true;
         }
     }
     if !found || !active {
         return Ok(None);
     }
+    if result_key.trim().is_empty() {
+        result_key = cmd_key.to_string();
+    }
+    let rkey = result_key.as_str().into_parameter();
 
-    match value_type.as_str() {
-        "num" | "number" => {
-            let n = number.ok_or("у команды тип «число», но число не услышано")?;
-            let value = n as f64;
+    let mut mode = String::new();
+    let mut has_row = false;
+    if let Some(mut cursor) = connection.execute(
+        "SELECT ValueMode FROM dbo.CommandResults WHERE CmdKey = ?",
+        (&rkey,),
+        None,
+    )? {
+        if let Some(mut row) = cursor.next_row()? {
+            mode = read_string(&mut row, 1)?.trim().to_lowercase();
+            has_row = true;
+        }
+    }
+    if !has_row {
+        return Ok(None);
+    }
+
+    let mut bit_on = false;
+    let mut pulse = false;
+    let mut value: Option<f64> = None;
+    let mode = match mode.as_str() {
+        "set" | "delta" | "text" => mode,
+        _ => "bit".to_string(),
+    };
+    match mode.as_str() {
+        "set" => {
+            let n = number.ok_or("у команды-уставки число не услышано")?;
+            let v = n as f64;
             connection.execute(
                 "UPDATE dbo.CommandResults SET ValueNum = ?, Seq = Seq + 1, UpdatedAt = SYSUTCDATETIME() WHERE CmdKey = ?",
-                (&value, &key),
+                (&v, &rkey),
                 None,
             )?;
-            value_type = "num".to_string();
+            value = Some(v);
         }
-        "text" | "string" => {
+        "delta" => {
+            let step = number.map(f64::from).unwrap_or(default_step as f64);
+            let v = if role == "neg" { -step } else { step };
+            connection.execute(
+                "UPDATE dbo.CommandResults SET ValueNum = ?, Seq = Seq + 1, UpdatedAt = SYSUTCDATETIME() WHERE CmdKey = ?",
+                (&v, &rkey),
+                None,
+            )?;
+            value = Some(v);
+        }
+        "text" => {
             // Задел под будущие скрипты для ПК: пока пишем число или фразу команды.
             let text = sql_text(&number.map(|n| n.to_string()).unwrap_or_else(|| phrase.to_string()));
             connection.execute(
                 &format!(
                     "UPDATE dbo.CommandResults SET ValueText = {text}, Seq = Seq + 1, UpdatedAt = SYSUTCDATETIME() WHERE CmdKey = ?"
                 ),
-                (&key,),
+                (&rkey,),
                 None,
             )?;
-            value_type = "text".to_string();
         }
         _ => {
+            bit_on = role != "neg";
+            pulse = role != "pos" && role != "neg";
             connection.execute(
                 &format!(
                     "UPDATE dbo.CommandResults SET ValueBit = {}, Seq = Seq + 1, UpdatedAt = SYSUTCDATETIME() WHERE CmdKey = ?",
                     u8::from(bit_on)
                 ),
-                (&key,),
+                (&rkey,),
                 None,
             )?;
-            value_type = "bit".to_string();
         }
     }
 
     let mut seq = 0;
     if let Some(mut cursor) = connection.execute(
         "SELECT CAST(Seq AS BIGINT) FROM dbo.CommandResults WHERE CmdKey = ?",
-        (&key,),
+        (&rkey,),
         None,
     )? {
         if let Some(mut row) = cursor.next_row()? {
             seq = read_opt_i64(&mut row, 1)?.unwrap_or(0);
         }
     }
-    Ok(Some(Written { value_type, bit_on, seq }))
+    Ok(Some(Written { mode, bit_on, pulse, value, seq, result_key: result_key.clone() }))
 }
 
 /// Через `delay` возвращает бит в 0, если за это время не пришла новая команда (Seq тот же).
-pub fn schedule_bit_reset(sql: SqlConfig, cmd_key: String, seq: i64, delay: Duration) {
+pub fn schedule_bit_reset(sql: SqlConfig, result_key: String, seq: i64, delay: Duration) {
     std::thread::spawn(move || {
         std::thread::sleep(delay);
         let result = (|| -> Result<(), Box<dyn Error>> {
             let environment = Environment::new()?;
             let connection = environment
                 .connect_with_connection_string(&sql.connection_string(), ConnectionOptions::default())?;
-            let key = cmd_key.as_str().into_parameter();
+            let key = result_key.as_str().into_parameter();
             connection.execute(
                 "UPDATE dbo.CommandResults SET ValueBit = 0, UpdatedAt = SYSUTCDATETIME() WHERE CmdKey = ? AND Seq = ?",
                 (&key, &seq),
@@ -173,7 +203,7 @@ pub fn schedule_bit_reset(sql: SqlConfig, cmd_key: String, seq: i64, delay: Dura
             Ok(())
         })();
         if let Err(error) = result {
-            eprintln!("OPC: не удалось сбросить бит команды {cmd_key}: {error}");
+            eprintln!("OPC: не удалось сбросить бит {result_key}: {error}");
         }
     });
 }
@@ -183,18 +213,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_pulse_two_seconds() {
+    fn defaults() {
         let c = OpcConfig::default();
         assert!(c.enabled);
         assert_eq!(c.bit_reset_s, 2.0);
-    }
-
-    #[test]
-    fn off_commands_are_recognised_by_first_word() {
-        let words = OpcConfig::default().off_words;
-        assert!(is_off_command("Выключить Освещение зал Второй этаж", &words));
-        assert!(!is_off_command("Включить Освещение зал Второй этаж", &words));
-        assert!(!is_off_command("", &words));
+        assert_eq!(c.default_step, 1.0);
     }
 
     #[test]

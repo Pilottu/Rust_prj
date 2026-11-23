@@ -64,7 +64,7 @@ trusted_connection = true
 
 [wake]
 enabled = true
-words = ["На фаня"]
+words = ["Домовой"]
 window_s = 6.0
 ack = "Слушаю."
 min_engines = 1
@@ -76,3 +76,8 @@ max_extra_words = 2
 enabled = true
 window_s = 8.0
 max_rounds = 3
+
+[opc]
+enabled = true
+bit_reset_s = 0   # 0 — не сбрасывать бит
+off_words = ["выключить", "отключить", "погасить"]  # эти команды пишут 0
