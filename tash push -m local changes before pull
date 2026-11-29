@@ -1,0 +1,49 @@
+[1mdiff --git a/.gitignore b/.gitignore[m
+[1mindex 6aa0161..66d535e 100644[m
+[1m--- a/.gitignore[m
+[1m+++ b/.gitignore[m
+[36m@@ -1,3 +1,6 @@[m
+ target/[m
+[32m+[m[32msldkit-0.3.1/[m
+ Voice_com_men/Com_wood/models/[m
+[31m-Log*.txt[m
+\ No newline at end of file[m
+[32m+[m[32mLog*.txt[m
+[32m+[m[32msipp/VulkanSceneGraph[m
+[32m+[m[32mJSnode/sldprt-format-research[m
+\ No newline at end of file[m
+[1mdiff --git a/Voice_com_men/Com_wood/vcm_listener/config.toml b/Voice_com_men/Com_wood/vcm_listener/config.toml[m
+[1mindex 6ebea0c..6a606ce 100644[m
+[1m--- a/Voice_com_men/Com_wood/vcm_listener/config.toml[m
+[1m+++ b/Voice_com_men/Com_wood/vcm_listener/config.toml[m
+[36m@@ -19,7 +19,7 @@[m [mtokens = "sherpa-onnx-streaming-zipformer-small-ru-vosk-int8-2025-08-16\\tokens.[m
+ [audio][m
+ # Часть имени устройства записи, регистр не важен. Пусто = устройство по умолчанию[m
+ # device = "UR28M"[m
+[31m-device = "Line (2- Steinberg UR28M)"[m
+[32m+[m[32mdevice = "Микрофон (Устройство с поддержкой High Definition Audio)"[m
+ # "auto" — взять более громкий канал, "left", "right" или "mix"[m
+ channel = "auto"[m
+ # Усиление в дБ после выбора канала (для линейного входа обычно 0…+20)[m
+[36m@@ -48,7 +48,7 @@[m [mconfirm = true[m
+ greeting = "Готов."[m
+ answer_window_s = 8.0[m
+ echo_tail_s = 0.4000000059604645[m
+[31m-output_device = "Voicemeeter Input (VB-Audio Voicemeeter VAIO)"[m
+[32m+[m[32moutput_device = "24P1W1 (Аудио Intel(R) для дисплеев)"[m
+ engine = "neural"[m
+ model_dir = "vits-piper-ru_RU-irina-medium"[m
+ speaker_id = 0[m
+[1mdiff --git a/Voice_com_men/Com_wood/vcm_listener/config.toml.bak b/Voice_com_men/Com_wood/vcm_listener/config.toml.bak[m
+[1mindex a4677ae..6ebea0c 100644[m
+[1m--- a/Voice_com_men/Com_wood/vcm_listener/config.toml.bak[m
+[1m+++ b/Voice_com_men/Com_wood/vcm_listener/config.toml.bak[m
+[36m@@ -64,7 +64,7 @@[m [mtrusted_connection = true[m
+ [m
+ [wake][m
+ enabled = true[m
+[31m-words = ["На фаня"][m
+[32m+[m[32mwords = ["Домовой"][m
+ window_s = 6.0[m
+ ack = "Слушаю."[m
+ min_engines = 1[m
