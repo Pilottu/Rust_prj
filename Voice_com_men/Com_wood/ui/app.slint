@@ -103,6 +103,8 @@ export component AppWindow inherits Window {
     callback tags_save();
     callback tag_join(int);
     callback tag_split(int);
+    callback tag_link(int, int);
+    callback tag_unlink(int);
     callback toggle_expand(int, int);
     callback finish_rename(int, string, int);
     callback select_item(int, string, int);
@@ -666,6 +668,8 @@ export component AppWindow inherits Window {
         save() => { root.tags_save(); }
         join(i) => { root.tag_join(i); }
         split(i) => { root.tag_split(i); }
+        link(s, t) => { root.tag_link(s, t); }
+        unlink(i) => { root.tag_unlink(i); }
         close() => { root.tags_visible = false; global_keys.focus(); }
     }
 }

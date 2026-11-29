@@ -44,6 +44,9 @@ struct Parts {
     tail: String,
     /// CmdKey без первого узла: у «Включить X» и «Выключить X» он одинаковый.
     tail_key: String,
+    /// Узлы цепочки без глагола и без числового узла: по нему приращение
+    /// «Увеличить Громкость …» находит установку «Сделай Громкость … 0-100».
+    ids_key: String,
 }
 
 fn split_parts(state: &AppState, cmd_key: &str, fallback: &str) -> Parts {
@@ -52,6 +55,7 @@ fn split_parts(state: &AppState, cmd_key: &str, fallback: &str) -> Parts {
         .map(|(_, rest)| rest.to_string())
         .unwrap_or_default();
     let (mut command, mut object, mut place) = (vec![], vec![], vec![]);
+    let mut ids: Vec<String> = Vec::new();
     let mut complete = true;
     for (position, id) in cmd_key
         .split('-')
@@ -66,6 +70,9 @@ fn split_parts(state: &AppState, cmd_key: &str, fallback: &str) -> Parts {
         if vcm_norm::command_form(&text).slot.is_some() {
             continue;
         }
+        if position > 0 {
+            ids.push(id.to_string());
+        }
         let category = tree_category(tree).unwrap_or_default().to_lowercase();
         if position == 0 || category.starts_with("ком") {
             command.push(text);
@@ -75,24 +82,18 @@ fn split_parts(state: &AppState, cmd_key: &str, fallback: &str) -> Parts {
             object.push(text);
         }
     }
+    let ids_key = ids.join("-");
     if complete && !command.is_empty() {
         return Parts {
             verb: command.join(" "),
-            tail: object
-                .into_iter()
-                .chain(place)
-                .collect::<Vec<_>>()
-                .join(" "),
+            tail: object.into_iter().chain(place).collect::<Vec<_>>().join(" "),
             tail_key,
+            ids_key,
         };
     }
     let mut words = fallback.split_whitespace();
     let verb = words.next().unwrap_or("").to_string();
-    Parts {
-        verb,
-        tail: words.collect::<Vec<_>>().join(" "),
-        tail_key,
-    }
+    Parts { verb, tail: words.collect::<Vec<_>>().join(" "), tail_key, ids_key }
 }
 
 #[derive(Clone)]
@@ -101,17 +102,30 @@ struct Entry {
     keys: Vec<String>,
     verbs: Vec<String>,
     tail_key: String,
+    ids_key: String,
     tail: String,
     label: String,
     active: bool,
     vtype: i32,
     /// Пользователь развязал пару: автоматически больше не связывать.
     split: bool,
+    /// Для приращения: ключ (keys[0]) строки-установки, с которой оно связано.
+    link_to: Option<String>,
+    /// "auto" — связь ищется автоматически, "manual" — выбрана вручную, "none" — отвязано вручную.
+    link_mode: String,
 }
 
 impl Entry {
     fn paired(&self) -> bool {
         self.keys.len() == 2
+    }
+    /// Приращение: пара с числовым значением («+ / -»).
+    fn is_delta(&self) -> bool {
+        self.paired() && self.vtype == 1
+    }
+    /// Установка: одиночная числовая команда («Сделай … 0-100»).
+    fn is_set(&self) -> bool {
+        !self.paired() && self.vtype == 1
     }
 }
 
@@ -123,21 +137,14 @@ struct Raw {
 }
 
 fn build_entries(state: &AppState, sources: Vec<TagSource>, defs: &[PairDef]) -> Vec<Entry> {
-    let def_stems: Vec<(String, String)> = defs
-        .iter()
-        .map(|d| (stem_of(&d.plus), stem_of(&d.minus)))
-        .collect();
+    let def_stems: Vec<(String, String)> =
+        defs.iter().map(|d| (stem_of(&d.plus), stem_of(&d.minus))).collect();
     let mut raws: Vec<Raw> = sources
         .into_iter()
         .map(|src| {
             let parts = split_parts(state, &src.cmd_key, &src.phrase);
             let stem = stem_of(&parts.verb);
-            Raw {
-                src,
-                parts,
-                stem,
-                used: false,
-            }
+            Raw { src, parts, stem, used: false }
         })
         .collect();
 
@@ -161,11 +168,7 @@ fn build_entries(state: &AppState, sources: Vec<TagSource>, defs: &[PairDef]) ->
                 .as_ref()
                 .map(|b| b.role.clone())
                 .unwrap_or_default();
-            let (pos, neg) = if first_role == "neg" {
-                (idxs[1], idxs[0])
-            } else {
-                (idxs[0], idxs[1])
-            };
+            let (pos, neg) = if first_role == "neg" { (idxs[1], idxs[0]) } else { (idxs[0], idxs[1]) };
             let def = def_stems
                 .iter()
                 .position(|(p, m)| *p == raws[pos].stem && *m == raws[neg].stem);
@@ -182,10 +185,7 @@ fn build_entries(state: &AppState, sources: Vec<TagSource>, defs: &[PairDef]) ->
     for (i, raw) in raws.iter().enumerate() {
         let split = raw.src.binding.as_ref().map_or(false, |b| b.split);
         if !raw.used && !split {
-            groups
-                .entry(raw.parts.tail_key.clone())
-                .or_default()
-                .push(i);
+            groups.entry(raw.parts.tail_key.clone()).or_default().push(i);
         }
     }
     let mut auto_pairs: Vec<(usize, usize, Option<usize>)> = Vec::new();
@@ -195,14 +195,8 @@ fn build_entries(state: &AppState, sources: Vec<TagSource>, defs: &[PairDef]) ->
             if plus.is_empty() || minus.is_empty() {
                 continue;
             }
-            let p = idxs
-                .iter()
-                .copied()
-                .find(|&i| !taken.contains(&i) && raws[i].stem == *plus);
-            let n = idxs
-                .iter()
-                .copied()
-                .find(|&i| !taken.contains(&i) && raws[i].stem == *minus);
+            let p = idxs.iter().copied().find(|&i| !taken.contains(&i) && raws[i].stem == *plus);
+            let n = idxs.iter().copied().find(|&i| !taken.contains(&i) && raws[i].stem == *minus);
             if let (Some(p), Some(n)) = (p, n) {
                 taken.push(p);
                 taken.push(n);
@@ -223,19 +217,27 @@ fn build_entries(state: &AppState, sources: Vec<TagSource>, defs: &[PairDef]) ->
             Some(d) => (defs[*d].label.clone(), defs[*d].num),
             None => ("пара".to_string(), false),
         };
-        let (active, vtype) = match &p.src.binding {
-            Some(b) => (b.active, b.vtype),
-            None => (true, if num { 1 } else { 0 }),
+        let (active, vtype, link_to, link_mode) = match &p.src.binding {
+            Some(b) => (
+                b.active,
+                b.vtype,
+                (!b.link_key.is_empty()).then(|| b.link_key.clone()),
+                b.link_mode.clone(),
+            ),
+            None => (true, if num { 1 } else { 0 }, None, "auto".to_string()),
         };
         entries.push(Entry {
             keys: vec![p.src.cmd_key.clone(), n.src.cmd_key.clone()],
             verbs: vec![p.parts.verb.clone(), n.parts.verb.clone()],
             tail_key: p.parts.tail_key.clone(),
+            ids_key: p.parts.ids_key.clone(),
             tail: p.parts.tail.clone(),
             label,
             active,
             vtype,
             split: false,
+            link_to,
+            link_mode,
         });
     }
     for raw in &raws {
@@ -250,28 +252,87 @@ fn build_entries(state: &AppState, sources: Vec<TagSource>, defs: &[PairDef]) ->
             keys: vec![raw.src.cmd_key.clone()],
             verbs: vec![raw.parts.verb.clone()],
             tail_key: raw.parts.tail_key.clone(),
+            ids_key: raw.parts.ids_key.clone(),
             tail: raw.parts.tail.clone(),
             label: String::new(),
             active,
             vtype,
             split,
+            link_to: None,
+            link_mode: "auto".to_string(),
         });
     }
     entries.sort_by_key(|e| (e.tail.to_lowercase(), e.verbs[0].to_lowercase()));
+    resolve_links(&mut entries);
+    place_linked(&mut entries);
     entries
+}
+
+/// Приводит связи приращение → установка в порядок: ручные и «отвязанные» сохраняются,
+/// остальные ищутся автоматически (у приращения и установки одинаковые узлы цепочки).
+fn resolve_links(entries: &mut Vec<Entry>) {
+    let set_keys: Vec<(String, String)> = entries
+        .iter()
+        .filter(|e| e.is_set())
+        .map(|e| (e.keys[0].clone(), e.ids_key.clone()))
+        .collect();
+    for e in entries.iter_mut() {
+        if !e.is_delta() {
+            e.link_to = None;
+            e.link_mode = "auto".to_string();
+            continue;
+        }
+        // Цель, которой больше нет (удалена или перестала быть числовой), — связь пропадает.
+        if let Some(target) = &e.link_to {
+            if !set_keys.iter().any(|(key, _)| key == target) {
+                e.link_to = None;
+                if e.link_mode == "manual" {
+                    e.link_mode = "auto".to_string();
+                }
+            }
+        }
+        match e.link_mode.as_str() {
+            "none" => e.link_to = None,
+            "manual" if e.link_to.is_some() => {}
+            _ => {
+                e.link_mode = "auto".to_string();
+                e.link_to = set_keys
+                    .iter()
+                    .find(|(_, ids)| !ids.is_empty() && *ids == e.ids_key)
+                    .map(|(key, _)| key.clone());
+            }
+        }
+    }
+}
+
+/// Связанное приращение ставится вплотную под свою установку, чтобы между ними была цепь.
+fn place_linked(entries: &mut Vec<Entry>) {
+    let links: Vec<(String, String)> = entries
+        .iter()
+        .filter_map(|e| e.link_to.clone().map(|target| (e.keys[0].clone(), target)))
+        .collect();
+    for (delta_key, target_key) in links {
+        let Some(from) = entries.iter().position(|e| e.keys[0] == delta_key) else {
+            continue;
+        };
+        let item = entries.remove(from);
+        let Some(mut at) = entries.iter().position(|e| e.keys[0] == target_key) else {
+            entries.insert(from, item);
+            continue;
+        };
+        at += 1;
+        while at < entries.len() && entries[at].link_to.as_deref() == Some(target_key.as_str()) {
+            at += 1;
+        }
+        entries.insert(at, item);
+    }
 }
 
 /// Имя тега для KEPServer: без точек, кавычек и «_» в начале.
 fn sanitize_tag(text: &str) -> String {
     let cleaned: String = text
         .chars()
-        .map(|c| {
-            if matches!(c, '.' | '"' | '\\' | '/') {
-                ' '
-            } else {
-                c
-            }
-        })
+        .map(|c| if matches!(c, '.' | '"' | '\\' | '/') { ' ' } else { c })
         .collect();
     let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     joined.trim_start_matches('_').chars().take(256).collect()
@@ -311,19 +372,16 @@ fn tag_names(entries: &[Entry]) -> Vec<String> {
         })
         .collect()
 }
+
 fn can_join(list: &[Entry], i: usize) -> bool {
     !list[i].paired()
-        && list.get(i + 1).map_or(false, |next| {
-            !next.paired() && next.tail_key == list[i].tail_key
-        })
+        && list
+            .get(i + 1)
+            .map_or(false, |next| !next.paired() && next.tail_key == list[i].tail_key)
 }
 
 fn to_row(e: &Entry, name: &str, join: bool) -> TagRow {
-    let verb = if e.paired() {
-        e.label.clone()
-    } else {
-        e.verbs[0].clone()
-    };
+    let verb = if e.paired() { e.label.clone() } else { e.verbs[0].clone() };
     TagRow {
         cmd_key: e.keys[0].clone().into(),
         verb: verb.into(),
@@ -332,6 +390,9 @@ fn to_row(e: &Entry, name: &str, join: bool) -> TagRow {
         vtype: e.vtype,
         paired: e.paired(),
         can_join: join,
+        is_delta: e.is_delta(),
+        is_set: e.is_set(),
+        linked: e.link_to.is_some(),
     }
 }
 
@@ -343,6 +404,9 @@ fn same(a: &TagRow, b: &TagRow) -> bool {
         && a.vtype == b.vtype
         && a.paired == b.paired
         && a.can_join == b.can_join
+        && a.is_delta == b.is_delta
+        && a.is_set == b.is_set
+        && a.linked == b.linked
 }
 
 /// Приводит строки модели в соответствие со списком (число строк должно совпадать).
@@ -366,13 +430,7 @@ pub fn wire_tag_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
 
     // Открыть окно
     {
-        let (w, m, s, en, df) = (
-            app.as_weak(),
-            model.clone(),
-            state.clone(),
-            entries.clone(),
-            defs.clone(),
-        );
+        let (w, m, s, en, df) = (app.as_weak(), model.clone(), state.clone(), entries.clone(), defs.clone());
         app.on_tags_open(move || {
             let ui = w.unwrap();
             let loaded = repository::load_pair_defs()
@@ -385,18 +443,17 @@ pub fn wire_tag_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                         .map(|i| to_row(&list[i], &names[i], can_join(&list, i)))
                         .collect();
                     let pairs = list.iter().filter(|e| e.paired()).count();
+                    let links = list.iter().filter(|e| e.link_to.is_some()).count();
                     ui.set_tags_status(
-                        format!("Строк: {}, из них пар: {}", list.len(), pairs).into(),
+                        format!("Строк: {}, из них пар: {}, связей приращение → установка: {}", list.len(), pairs, links)
+                            .into(),
                     );
                     *df.borrow_mut() = pair_defs;
                     *en.borrow_mut() = list;
                     m.set_vec(rows);
                 }
                 Err(error) => {
-                    crate::historian::log(
-                        "ERROR",
-                        &format!("Не удалось загрузить список тегов: {error}"),
-                    );
+                    crate::historian::log("ERROR", &format!("Не удалось загрузить список тегов: {error}"));
                     en.borrow_mut().clear();
                     m.set_vec(Vec::<TagRow>::new());
                     ui.set_tags_status(format!("Ошибка: {error}").into());
@@ -415,11 +472,13 @@ pub fn wire_tag_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 entry.active = active;
                 entry.vtype = vtype;
             }
+            resolve_links(&mut list);
+            place_linked(&mut list);
             refresh_view(&m, &list);
         });
     }
 
-    // Связать строку со следующей
+    // Связать строку со следующей (вкл/выкл, +/-)
     {
         let (m, en, df) = (model.clone(), entries.clone(), defs.clone());
         app.on_tag_join(move |index| {
@@ -440,8 +499,7 @@ pub fn wire_tag_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 .any(|d| stem_of(&d.plus) == stem_b && stem_of(&d.minus) == stem_a);
             let (pos, neg) = if reversed { (b, a) } else { (a, b) };
             let def = defs.iter().find(|d| {
-                stem_of(&d.plus) == stem_of(&pos.verbs[0])
-                    && stem_of(&d.minus) == stem_of(&neg.verbs[0])
+                stem_of(&d.plus) == stem_of(&pos.verbs[0]) && stem_of(&d.minus) == stem_of(&neg.verbs[0])
             });
             let (label, num) = def
                 .map(|d| (d.label.clone(), d.num))
@@ -450,15 +508,20 @@ pub fn wire_tag_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 keys: vec![pos.keys[0].clone(), neg.keys[0].clone()],
                 verbs: vec![pos.verbs[0].clone(), neg.verbs[0].clone()],
                 tail_key: pos.tail_key.clone(),
+                ids_key: pos.ids_key.clone(),
                 tail: pos.tail.clone(),
                 label,
                 active: pos.active,
                 vtype: if num { 1 } else { pos.vtype },
                 split: false,
+                link_to: None,
+                link_mode: "auto".to_string(),
             };
             list[i] = merged;
             list.remove(i + 1);
             m.remove(i + 1);
+            resolve_links(&mut list);
+            place_linked(&mut list);
             refresh_view(&m, &list);
         });
     }
@@ -477,17 +540,62 @@ pub fn wire_tag_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 keys: vec![e.keys[n].clone()],
                 verbs: vec![e.verbs[n].clone()],
                 tail_key: e.tail_key.clone(),
+                ids_key: e.ids_key.clone(),
                 tail: e.tail.clone(),
                 label: String::new(),
                 active: e.active,
                 vtype: e.vtype,
                 split: true,
+                link_to: None,
+                link_mode: "auto".to_string(),
             };
             list[i] = make(0);
             list.insert(i + 1, make(1));
             let names = display_names(&list);
             m.insert(i + 1, to_row(&list[i + 1], &names[i + 1], false));
+            resolve_links(&mut list);
+            place_linked(&mut list);
             refresh_view(&m, &list);
+        });
+    }
+
+    // Связать приращение (строка «+ / -») с установкой (одиночная числовая команда)
+    {
+        let (w, m, en) = (app.as_weak(), model.clone(), entries.clone());
+        app.on_tag_link(move |source, target| {
+            let (s, t) = (source as usize, target as usize);
+            let mut list = en.borrow_mut();
+            if s >= list.len() || t >= list.len() || s == t || !list[s].is_delta() || !list[t].is_set() {
+                return;
+            }
+            let target_key = list[t].keys[0].clone();
+            list[s].link_to = Some(target_key);
+            list[s].link_mode = "manual".to_string();
+            resolve_links(&mut list);
+            place_linked(&mut list);
+            refresh_view(&m, &list);
+            if let Some(ui) = w.upgrade() {
+                ui.set_tags_status("Приращение связано с установкой. Не забудьте нажать «Сохранить».".into());
+            }
+        });
+    }
+
+    // Отвязать приращение от установки (автосвязь для него больше не включается)
+    {
+        let (w, m, en) = (app.as_weak(), model.clone(), entries.clone());
+        app.on_tag_unlink(move |index| {
+            let i = index as usize;
+            let mut list = en.borrow_mut();
+            if i >= list.len() || list[i].link_to.is_none() {
+                return;
+            }
+            list[i].link_to = None;
+            list[i].link_mode = "none".to_string();
+            resolve_links(&mut list);
+            refresh_view(&m, &list);
+            if let Some(ui) = w.upgrade() {
+                ui.set_tags_status("Приращение отвязано. Не забудьте нажать «Сохранить».".into());
+            }
         });
     }
 
@@ -528,6 +636,8 @@ pub fn wire_tag_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                         result_key: e.keys[0].clone(),
                         split: e.split,
                         value_mode: mode,
+                        link_key: e.link_to.clone().unwrap_or_default(),
+                        link_mode: if e.is_delta() { e.link_mode.clone() } else { "auto".to_string() },
                     });
                 }
             }
@@ -535,14 +645,12 @@ pub fn wire_tag_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 Ok((tags, active)) => {
                     crate::historian::log(
                         "INFO",
-                        &format!("Тэги OPC сохранены: тэгов={tags}, в работе={active}"),
+                        &format!("Теги OPC сохранены: тегов={tags}, в работе={active}"),
                     );
-                    ui.set_tags_status(
-                        format!("Сохранено: тэгов {tags}, в работе {active}").into(),
-                    );
+                    ui.set_tags_status(format!("Сохранено: тегов {tags}, в работе {active}").into());
                 }
                 Err(error) => {
-                    crate::historian::log("ERROR", &format!("Не удалось сохранить тэги: {error}"));
+                    crate::historian::log("ERROR", &format!("Не удалось сохранить теги: {error}"));
                     ui.set_tags_status(format!("Ошибка сохранения: {error}").into());
                 }
             }

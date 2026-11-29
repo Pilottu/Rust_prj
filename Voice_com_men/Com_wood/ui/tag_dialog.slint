@@ -8,6 +8,9 @@ export struct TagRow {
     vtype: int, // 0 = бит, 1 = число, 2 = текст
     paired: bool,
     can_join: bool,
+    is_delta: bool, // пара «+ / -» с числовым значением: приращение
+    is_set: bool,   // одиночная числовая команда: установка
+    linked: bool,   // приращение связано с установкой строкой выше
 }
 
 component TypeChip inherits Rectangle {
@@ -30,14 +33,49 @@ component TypeChip inherits Rectangle {
     TouchArea { clicked => { root.picked(); } }
 }
 
+// Два связанных вертикальных звена цепи: верхнее заходит в строку выше.
+component ChainLinks inherits Rectangle {
+    width: 36px;
+    height: 34px;
+    Rectangle {
+        x: 13px;
+        y: -13px;
+        width: 10px;
+        height: 20px;
+        border-radius: 5px;
+        border-width: 2px;
+        border-color: #7fd1ff;
+    }
+    Rectangle {
+        x: 13px;
+        y: -1px;
+        width: 10px;
+        height: 20px;
+        border-radius: 5px;
+        border-width: 2px;
+        border-color: #7fd1ff;
+    }
+}
+
 export component TagDialog inherits Rectangle {
     in property <[TagRow]> rows;
     in property <string> status;
     callback row_changed(int, bool, int);
     callback join(int);
     callback split(int);
+    callback link(int, int);
+    callback unlink(int);
     callback save();
     callback close();
+
+    // Выделенная строка и режим выбора цели для связывания.
+    in-out property <int> sel_row: -1;
+    in-out property <int> link_source: -1;
+    // Контекстное меню: -1 нет, 0 строка «+ / -», 1 звенья цепи.
+    in-out property <int> menu_kind: -1;
+    in-out property <int> menu_row: -1;
+    in-out property <length> menu_x: 0px;
+    in-out property <length> menu_y: 0px;
 
     background: #00000090;
     TouchArea { }
@@ -63,7 +101,7 @@ export component TagDialog inherits Rectangle {
                 font-weight: 700;
             }
             Text {
-                text: "Пары (вкл/выкл, +/-) показаны одной строкой. «развязать» делит пару, «связать» объединяет строку со следующей.";
+                text: "Пары (вкл/выкл, +/-) показаны одной строкой. Правый клик по строке «+ / -» — связать приращение с установкой, правый клик по звеньям цепи — отвязать.";
                 color: #8a8a95;
                 font-size: 12px;
             }
@@ -72,7 +110,37 @@ export component TagDialog inherits Rectangle {
                 vertical-stretch: 1;
                 for row[i] in root.rows : Rectangle {
                     height: 34px;
-                    background: row.paired ? #26323d : transparent;
+                    background: i == root.link_source ? #5a4a1e
+                        : (root.link_source >= 0 && row.is_set) ? #234a2c
+                        : i == root.sel_row ? #34455a
+                        : row.paired ? #26323d : transparent;
+
+                    // Вся строка кликабельна: левая кнопка выделяет (или выбирает цель),
+                    // правая на «+ / -» открывает меню. Элементы поверх строки ловят свои клики сами.
+                    TouchArea {
+                        pointer-event(e) => {
+                            if (e.kind == PointerEventKind.up) {
+                                if (e.button == PointerEventButton.right) {
+                                    if (row.is_delta) {
+                                        root.menu_kind = 0;
+                                        root.menu_row = i;
+                                        root.menu_x = self.absolute-position.x - root.absolute-position.x + self.mouse-x;
+                                        root.menu_y = self.absolute-position.y - root.absolute-position.y + self.mouse-y;
+                                    }
+                                } else if (e.button == PointerEventButton.left) {
+                                    if (root.link_source >= 0) {
+                                        if (row.is_set) {
+                                            root.link(root.link_source, i);
+                                        }
+                                        root.link_source = -1;
+                                    } else {
+                                        root.sel_row = i;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     HorizontalLayout {
                         spacing: 10px;
                         CheckBox {
@@ -98,6 +166,21 @@ export component TagDialog inherits Rectangle {
                             vertical-alignment: center;
                             overflow: elide;
                             horizontal-stretch: 1;
+                        }
+                        // Мнемоника связи перед колонкой маркеров.
+                        Rectangle {
+                            width: 36px;
+                            if row.linked : ChainLinks { }
+                            if row.linked : TouchArea {
+                                pointer-event(e) => {
+                                    if (e.kind == PointerEventKind.up && e.button == PointerEventButton.right) {
+                                        root.menu_kind = 1;
+                                        root.menu_row = i;
+                                        root.menu_x = self.absolute-position.x - root.absolute-position.x + self.mouse-x;
+                                        root.menu_y = self.absolute-position.y - root.absolute-position.y + self.mouse-y;
+                                    }
+                                }
+                            }
                         }
                         TypeChip { label: "бит";   selected: row.vtype == 0; picked => { root.row_changed(i, row.active, 0); } }
                         TypeChip { label: "число"; selected: row.vtype == 1; picked => { root.row_changed(i, row.active, 1); } }
@@ -126,14 +209,76 @@ export component TagDialog inherits Rectangle {
             HorizontalLayout {
                 spacing: 10px;
                 Text {
-                    text: root.status;
-                    color: #aaaab5;
+                    text: root.link_source >= 0
+                        ? "Выберите строку-установку (подсвечена зелёным). Любой другой клик — отмена."
+                        : root.status;
+                    color: root.link_source >= 0 ? #7fe08f : #aaaab5;
                     font-size: 12px;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
                 }
                 Button { text: "Сохранить"; clicked => { root.save(); } }
                 Button { text: "Закрыть";   clicked => { root.close(); } }
+            }
+        }
+    }
+
+    // Пока меню открыто, любой клик мимо него закрывает меню.
+    if root.menu_kind >= 0 : TouchArea {
+        z: 100;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                root.menu_kind = -1;
+            }
+        }
+    }
+
+    if root.menu_kind == 0 : Rectangle {
+        x: Math.min(root.menu_x, root.width - 300px);
+        y: Math.min(root.menu_y, root.height - 60px);
+        width: 280px;
+        height: 38px;
+        z: 101;
+        background: #1e1e24;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: #ffffff20;
+        TouchArea {
+            clicked => {
+                root.link_source = root.menu_row;
+                root.menu_kind = -1;
+            }
+            Text {
+                text: "Связать приращение с установкой";
+                color: #55ffff;
+                font-size: 13px;
+                x: 10px;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    if root.menu_kind == 1 : Rectangle {
+        x: Math.min(root.menu_x, root.width - 300px);
+        y: Math.min(root.menu_y, root.height - 60px);
+        width: 160px;
+        height: 38px;
+        z: 101;
+        background: #1e1e24;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: #ffffff20;
+        TouchArea {
+            clicked => {
+                root.unlink(root.menu_row);
+                root.menu_kind = -1;
+            }
+            Text {
+                text: "Отвязать";
+                color: #ff5555;
+                font-size: 13px;
+                x: 10px;
+                vertical-alignment: center;
             }
         }
     }

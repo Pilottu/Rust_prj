@@ -302,6 +302,15 @@ CREATE TABLE dbo.CommandPairs (
     [Label] NVARCHAR(64) NOT NULL,
     [Kind] NVARCHAR(8) NOT NULL CONSTRAINT DF_CommandPairs_Kind DEFAULT (N'bit')
 );
+
+IF COL_LENGTH(N'dbo.CommandBindings', N'LinkKey') IS NULL
+ALTER TABLE dbo.CommandBindings ADD LinkKey NVARCHAR(128) NOT NULL
+CONSTRAINT DF_CommandBindings_LinkKey DEFAULT (N'') WITH VALUES;
+
+IF COL_LENGTH(N'dbo.CommandBindings', N'LinkMode') IS NULL
+ALTER TABLE dbo.CommandBindings ADD LinkMode NVARCHAR(8) NOT NULL
+CONSTRAINT DF_CommandBindings_LinkMode DEFAULT (N'auto') WITH VALUES;
+
 IF OBJECT_ID(N'dbo.CommandVocab', N'U') IS NULL
     CREATE TABLE dbo.CommandVocab (
         Stem NVARCHAR(100) NOT NULL,
@@ -1022,6 +1031,8 @@ pub struct SavedBinding {
     pub role: String,
     pub result_key: String,
     pub split: bool,
+    pub link_key: String,
+    pub link_mode: String,
 }
 
 pub struct TagSource {
@@ -1050,6 +1061,8 @@ pub struct TagBinding {
     pub split: bool,
     /// "bit", "set", "delta" или "text".
     pub value_mode: &'static str,
+    pub link_key: String,
+    pub link_mode: String,
 }
 
 fn vtype_to_str(vtype: i32) -> &'static str {
@@ -1138,7 +1151,8 @@ pub fn load_tag_sources() -> Result<Vec<TagSource>, Box<dyn Error>> {
         "SELECT p.CmdKey, MIN(p.Vozmozhnie), MAX(CAST(p.HasSlot AS INT)), \
                 MAX(CASE WHEN b.CmdKey IS NULL THEN 0 ELSE 1 END), \
                 ISNULL(MAX(b.ValueType), N''), ISNULL(MAX(CAST(b.Active AS INT)), 1), \
-                ISNULL(MAX(b.[Role]), N''), ISNULL(MAX(b.ResultKey), N''), ISNULL(MAX(b.PairMode), N'auto') \
+                ISNULL(MAX(b.[Role]), N''), ISNULL(MAX(b.ResultKey), N''), ISNULL(MAX(b.PairMode), N'auto'), \
+                ISNULL(MAX(b.LinkKey), N''), ISNULL(MAX(b.LinkMode), N'auto') \
          FROM dbo.CommandPool AS p \
          LEFT JOIN dbo.CommandBindings AS b ON b.CmdKey = p.CmdKey \
          WHERE p.Rang = 0 \
@@ -1155,12 +1169,16 @@ pub fn load_tag_sources() -> Result<Vec<TagSource>, Box<dyn Error>> {
             let role = read_string(&mut row, 7)?;
             let result_key = read_string(&mut row, 8)?;
             let pair_mode = read_string(&mut row, 9)?;
+            let link_key = read_string(&mut row, 10)?;
+            let link_mode = read_string(&mut row, 11)?;
             let binding = has_binding.then(|| SavedBinding {
                 vtype: vtype_from_str(&saved_type).unwrap_or(0),
                 active,
                 role: role.trim().to_lowercase(),
                 result_key,
                 split: pair_mode.trim().eq_ignore_ascii_case("split"),
+                link_key,
+                link_mode: link_mode.trim().to_lowercase(),
             });
             rows.push(TagSource { cmd_key, phrase, has_slot, binding });
         }
@@ -1190,15 +1208,17 @@ pub fn save_tag_bindings(items: &[TagBinding]) -> Result<(usize, usize), Box<dyn
             let role = bind_text(item.role);
             let result_key = bind_text(&item.result_key);
             let pair_mode = bind_text(if item.split { "split" } else { "auto" });
+            let link_key = bind_text(&item.link_key);
+            let link_mode = bind_text(&item.link_mode);
             let active = i32::from(item.active);
 
             connection.execute("DELETE FROM dbo.CommandBindings WHERE CmdKey = ?", (&key,))?;
             connection.execute(
-                "INSERT INTO dbo.CommandBindings (CmdKey, TagName, ValueType, Active, [Role], ResultKey, PairMode) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (&key, &tag, &vtype, &active, &role, &result_key, &pair_mode),
+                "INSERT INTO dbo.CommandBindings (CmdKey, TagName, ValueType, Active, [Role], ResultKey, PairMode, LinkKey, LinkMode) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (&key, &tag, &vtype, &active, &role, &result_key, &pair_mode, &link_key, &link_mode),
             )?;
-
+            
             if item.role != "neg" {
                 tags += 1;
                 if item.active {
