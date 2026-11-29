@@ -5,7 +5,7 @@
 // печатается на экран. Ключ сравнения здесь ЧЕРНОВОЙ (draft_norm), настоящий
 // нормализатор со стеммером и словарём команд будет позже.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::io::Write;
 use std::path::Path;
@@ -26,7 +26,7 @@ use crate::history::History;
 use crate::sql_pool::{self, SqlConfig};
 use crate::results::{self, OpcConfig};
 use crate::wake::{decide, MatchingConfig, WakeConfig, WakeDecision, WakeState, WakeWords};
-use vcm_norm::{speech_form, CommandIndex, Match, SpeechForm};
+use vcm_norm::{speech_form, CommandIndex, Match, SpeechForm, SLOT_MARK};
 use crate::voting::Verdict;
 
 const SAMPLE_RATE: u32 = 16_000;
@@ -59,6 +59,8 @@ struct Pipeline {
     clarify_cfg: ClarifyConfig,
     sql: SqlConfig,
     opc: OpcConfig,
+    delta_keys: HashSet<String>,
+    heard_number: Option<u32>,
 }
 
 fn create_vad(model: &str, cfg: &VadConfig) -> Result<VoiceActivityDetector, Box<dyn Error>> {
@@ -82,6 +84,26 @@ fn create_vad(model: &str, cfg: &VadConfig) -> Result<VoiceActivityDetector, Box
         .ok_or_else(|| "не удалось создать детектор речи (проверьте silero_vad.onnx)".into())
 }
 
+/// Число, которое одинаково расслышали не меньше `min_agree` движков (иначе None).
+fn consensus_number(forms: &[SpeechForm], min_agree: usize) -> Option<u32> {
+    let mut counts: Vec<(u32, usize)> = Vec::new();
+    for n in forms.iter().filter_map(|f| f.number) {
+        match counts.iter_mut().find(|(v, _)| *v == n) {
+            Some((_, c)) => *c += 1,
+            None => counts.push((n, 1)),
+        }
+    }
+    let best = counts.iter().map(|(_, c)| *c).max()?;
+    if best < min_agree.max(1) {
+        return None;
+    }
+    let mut leaders = counts.iter().filter(|(_, c)| *c == best);
+    let first = leaders.next()?;
+    if leaders.next().is_some() {
+        return None;
+    }
+    Some(first.0)
+}
 
 impl Pipeline {
     fn reference_of(&self, cmd_key: &str) -> String {
@@ -92,20 +114,73 @@ impl Pipeline {
     }
 
     /// Принятая команда -> dbo.CommandResults (её читает OPC-сервер).
+    /// Фраза с числом, которой нет среди команд со слотом: для приращений («Увеличь громкость на десять»)
+    /// число отбрасываем и ищем команду ещё раз. Само число потом берётся из consensus_number.
+    fn rescue_delta_numbers(&self, forms: &[SpeechForm], has_text: &[bool], matches: &mut [Match]) {
+        if self.delta_keys.is_empty() {
+            return;
+        }
+        let remove: HashSet<String> = HashSet::from([SLOT_MARK.to_string()]);
+        for (i, form) in forms.iter().enumerate() {
+            if !has_text[i] || form.number.is_none() || !matches!(matches[i], Match::None) {
+                continue;
+            }
+            let bare = form.without(&remove);
+            if let Match::Exact { cmd_key, number: None } = self.index.lookup_tolerant(&bare, self.max_extra) {
+                if self.delta_keys.contains(&cmd_key) {
+                    matches[i] = Match::Exact { cmd_key, number: None };
+                }
+            }
+        }
+    }
+
+    /// Принятая команда -> dbo.CommandResults (её читает OPC-сервер).
     fn publish_result(&mut self, cmd_key: &str, number: Option<u32>) {
         if !self.opc.enabled {
             return;
         }
         let phrase = self.reference_of(cmd_key);
-        match results::write_result(&self.sql, cmd_key, number, &phrase, self.opc.default_step) {
+        // У приращения число могло прозвучать «мимо слота»: берём согласованное движками.
+        let number = number.or_else(|| {
+            if self.delta_keys.contains(cmd_key) {
+                self.heard_number
+            } else {
+                None
+            }
+        });
+        // Границы слота уставки (например, 0–100) для приращений, связанных с ней.
+        let slot_of = |key: &str| self.index.slot(key).map(|s| (s.min as f64, s.max as f64));
+        match results::write_result(&self.sql, cmd_key, number, &phrase, self.opc.default_step, &slot_of) {
             Ok(Some(written)) => {
                 let what = match written.mode.as_str() {
                     "bit" => format!("bit = {}", u8::from(written.bit_on)),
-                    "delta" => format!("приращение {:+}", written.value.unwrap_or(0.0)),
+                    "delta" => format!(
+                        "приращение {:+}{}",
+                        written.value.unwrap_or(0.0),
+                        if written.default_used { " (шаг по умолчанию)" } else { " (голосом)" }
+                    ),
                     "set" => format!("уставка {}", written.value.unwrap_or(0.0)),
                     other => other.to_string(),
                 };
                 println!("  OPC: «{}» записано ({}), Seq {}", phrase, what, written.seq);
+                if let Some(t) = &written.target {
+                    let before = match t.before {
+                        Some(v) => format!("{v}"),
+                        None => "не задана, считаем от 0".to_string(),
+                    };
+                    println!(
+                        "  OPC: уставка «{}»: {} → {}{}, Seq {}",
+                        self.reference_of(&t.result_key),
+                        before,
+                        t.after,
+                        if t.clamped { " (упёрлись в границу слота)" } else { "" },
+                        t.seq
+                    );
+                } else if written.mode == "delta" && !written.linked {
+                    println!("  OPC: связь с установкой не задана — записано только приращение");
+                } else if written.mode == "delta" {
+                    println!("  OPC: тег-установка из LinkKey не найден в dbo.CommandResults (она «в работе»?)");
+                }
                 if written.pulse && written.bit_on && self.opc.bit_reset_s > 0.0 {
                     results::schedule_bit_reset(
                         self.sql.clone(),
@@ -119,7 +194,7 @@ impl Pipeline {
             Err(error) => println!("  OPC: ошибка записи в dbo.CommandResults: {error}"),
         }
     }
-        
+    
     /// Фраза не нам (нет кодового слова) или только кодовое слово: показываем одной строкой.
     fn print_skipped(&self, seconds: f32, texts: &[crate::engines::EngineText], note: &str) {
         let heard = texts.iter().map(|t| t.text.as_str()).find(|t| !t.is_empty()).unwrap_or("—");
@@ -340,12 +415,15 @@ impl Pipeline {
         }
 
         // 4. Обычный разбор
+        self.heard_number = None;
         let (matches, vocab_hit): (Vec<Match>, Vec<bool>) = match &followup {
             Some(v) => (v.iter().map(|x| x.matched.clone()).collect(), vec![true; texts.len()]),
-            None => (
-                match_forms(&self.index, &forms, &has_text, self.max_extra, false),
-                forms.iter().map(|f| self.index.vocab_hit(f)).collect(),
-            ),
+            None => {
+                let mut found = match_forms(&self.index, &forms, &has_text, self.max_extra, false);
+                self.rescue_delta_numbers(&forms, &has_text, &mut found);
+                self.heard_number = consensus_number(&forms, self.min_agree);
+                (found, forms.iter().map(|f| self.index.vocab_hit(f)).collect())
+            }
         };
         let eval = judge(&self.index, matches, &has_text, &vocab_hit, self.min_agree);
 
@@ -525,6 +603,15 @@ pub fn run(
         println!("ВНИМАНИЕ: пул пуст. Запустите основную программу, чтобы она записала пул, и перезапустите слушатель.");
     }
 
+    let delta_keys = match results::load_delta_keys(sql) {
+        Ok(keys) => keys,
+        Err(e) => {
+            println!("  OPC: не удалось прочитать приращения из dbo.CommandBindings ({e}) — число «на десять» для «+ / -» работать не будет.");
+            HashSet::new()
+        }
+    };
+    println!("Команд приращения («+ / -»): {}", delta_keys.len());
+
     let speaker = match Speaker::start(tts) {
         Ok(sp) => {
             if sp.is_enabled() {
@@ -572,6 +659,8 @@ pub fn run(
         clarify_cfg: clarify_cfg.clone(),
         sql: sql.clone(),
         opc: opc.clone(),
+        delta_keys,
+        heard_number: None,
     };
     if clarify_cfg.enabled {
         if pipeline.vocab.is_empty() {

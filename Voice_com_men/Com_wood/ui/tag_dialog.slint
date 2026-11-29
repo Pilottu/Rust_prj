@@ -1,4 +1,4 @@
-import { CheckBox, ListView, Button } from "std-widgets.slint";
+import { CheckBox, ListView, Button, LineEdit } from "std-widgets.slint";
 
 export struct TagRow {
     cmd_key: string,
@@ -65,6 +65,9 @@ export component TagDialog inherits Rectangle {
     callback split(int);
     callback link(int, int);
     callback unlink(int);
+    // Приращение по умолчанию: текущий шаг строки и сохранение (пустой ответ — успех).
+    callback step_value(int) -> string;
+    callback step_save(int, string) -> string;
     callback save();
     callback close();
 
@@ -76,6 +79,18 @@ export component TagDialog inherits Rectangle {
     in-out property <int> menu_row: -1;
     in-out property <length> menu_x: 0px;
     in-out property <length> menu_y: 0px;
+    // Окошко «Приращение по умолчанию».
+    in-out property <bool> step_visible: false;
+    in-out property <int> step_row: -1;
+    in-out property <string> step_text: "";
+    in-out property <string> step_error: "";
+
+    function apply_step() {
+        root.step_error = root.step_save(root.step_row, root.step_text);
+        if (root.step_error == "") {
+            root.step_visible = false;
+        }
+    }
 
     background: #00000090;
     TouchArea { }
@@ -235,21 +250,41 @@ export component TagDialog inherits Rectangle {
 
     if root.menu_kind == 0 : Rectangle {
         x: Math.min(root.menu_x, root.width - 300px);
-        y: Math.min(root.menu_y, root.height - 60px);
+        y: Math.min(root.menu_y, root.height - 100px);
         width: 280px;
-        height: 38px;
+        height: 76px;
         z: 101;
         background: #1e1e24;
         border-radius: 4px;
         border-width: 1px;
         border-color: #ffffff20;
         TouchArea {
+            y: 0px;
+            height: 38px;
             clicked => {
                 root.link_source = root.menu_row;
                 root.menu_kind = -1;
             }
             Text {
                 text: "Связать приращение с установкой";
+                color: #55ffff;
+                font-size: 13px;
+                x: 10px;
+                vertical-alignment: center;
+            }
+        }
+        TouchArea {
+            y: 38px;
+            height: 38px;
+            clicked => {
+                root.step_text = root.step_value(root.menu_row);
+                root.step_row = root.menu_row;
+                root.step_error = "";
+                root.step_visible = true;
+                root.menu_kind = -1;
+            }
+            Text {
+                text: "Приращение по умолчанию…";
                 color: #55ffff;
                 font-size: 13px;
                 x: 10px;
@@ -279,6 +314,69 @@ export component TagDialog inherits Rectangle {
                 font-size: 13px;
                 x: 10px;
                 vertical-alignment: center;
+            }
+        }
+    }
+
+    // Окошко «Приращение по умолчанию» (модальное).
+    if root.step_visible : TouchArea {
+        z: 200;
+        Rectangle {
+            background: #00000070;
+        }
+        Rectangle {
+            width: 460px;
+            height: 210px;
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2;
+            background: #1c1c22;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: #ffffff30;
+            // Клики внутри окошка не должны закрывать его и не уходят вниз.
+            TouchArea { }
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+                Text {
+                    text: "Приращение по умолчанию";
+                    color: #ffd700;
+                    font-size: 16px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: root.step_row >= 0 ? root.rows[root.step_row].phrase : "";
+                    color: #8a8a95;
+                    font-size: 12px;
+                    overflow: elide;
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: "Шаг, %:";
+                        color: #e8e8ee;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                    }
+                    LineEdit {
+                        width: 140px;
+                        text: root.step_text;
+                        edited(t) => { root.step_text = t; }
+                        accepted(t) => { root.step_text = t; root.apply_step(); }
+                    }
+                }
+                Text {
+                    text: root.step_error;
+                    color: #ff6b6b;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+                    Button { text: "Сохранить"; clicked => { root.apply_step(); } }
+                    Button { text: "Закрыть";   clicked => { root.step_visible = false; } }
+                }
             }
         }
     }

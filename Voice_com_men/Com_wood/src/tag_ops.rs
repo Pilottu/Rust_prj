@@ -2,12 +2,15 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::command_pool::tree_category;
 use crate::repository::{self, PairDef, TagBinding, TagSource};
 use crate::state::{AppState, CADTree, RawItem};
 use crate::{AppWindow, TagRow};
+
+/// Приращение по умолчанию (шаг), в процентах.
+const DEFAULT_STEP: f64 = 5.0;
 
 fn stem_of(text: &str) -> String {
     vcm_norm::command_form(text).key.to_string()
@@ -113,6 +116,8 @@ struct Entry {
     link_to: Option<String>,
     /// "auto" — связь ищется автоматически, "manual" — выбрана вручную, "none" — отвязано вручную.
     link_mode: String,
+    /// Шаг приращения по умолчанию (для пар «+ / -»), %.
+    step: f64,
 }
 
 impl Entry {
@@ -217,14 +222,15 @@ fn build_entries(state: &AppState, sources: Vec<TagSource>, defs: &[PairDef]) ->
             Some(d) => (defs[*d].label.clone(), defs[*d].num),
             None => ("пара".to_string(), false),
         };
-        let (active, vtype, link_to, link_mode) = match &p.src.binding {
+        let (active, vtype, link_to, link_mode, step) = match &p.src.binding {
             Some(b) => (
                 b.active,
                 b.vtype,
                 (!b.link_key.is_empty()).then(|| b.link_key.clone()),
                 b.link_mode.clone(),
+                b.step,
             ),
-            None => (true, if num { 1 } else { 0 }, None, "auto".to_string()),
+            None => (true, if num { 1 } else { 0 }, None, "auto".to_string(), DEFAULT_STEP),
         };
         entries.push(Entry {
             keys: vec![p.src.cmd_key.clone(), n.src.cmd_key.clone()],
@@ -238,6 +244,7 @@ fn build_entries(state: &AppState, sources: Vec<TagSource>, defs: &[PairDef]) ->
             split: false,
             link_to,
             link_mode,
+            step,
         });
     }
     for raw in &raws {
@@ -260,6 +267,7 @@ fn build_entries(state: &AppState, sources: Vec<TagSource>, defs: &[PairDef]) ->
             split,
             link_to: None,
             link_mode: "auto".to_string(),
+            step: DEFAULT_STEP,
         });
     }
     entries.sort_by_key(|e| (e.tail.to_lowercase(), e.verbs[0].to_lowercase()));
@@ -422,6 +430,12 @@ fn refresh_view(model: &VecModel<TagRow>, entries: &[Entry]) {
     }
 }
 
+/// Шаг для показа: 5 вместо 5.0, 2,5 вместо 2.500.
+fn format_step(step: f64) -> String {
+    let text = format!("{:.3}", step);
+    text.trim_end_matches('0').trim_end_matches('.').replace('.', ",")
+}
+
 pub fn wire_tag_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
     let model: Rc<VecModel<TagRow>> = Rc::new(VecModel::default());
     app.set_tag_rows(ModelRc::from(model.clone()));
@@ -516,6 +530,7 @@ pub fn wire_tag_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 split: false,
                 link_to: None,
                 link_mode: "auto".to_string(),
+                step: pos.step,
             };
             list[i] = merged;
             list.remove(i + 1);
@@ -548,6 +563,7 @@ pub fn wire_tag_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 split: true,
                 link_to: None,
                 link_mode: "auto".to_string(),
+                step: e.step,
             };
             list[i] = make(0);
             list.insert(i + 1, make(1));
@@ -599,6 +615,47 @@ pub fn wire_tag_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
+    // Приращение по умолчанию: текущий шаг для окошка
+    {
+        let en = entries.clone();
+        app.on_tag_step_value(move |index| -> SharedString {
+            let list = en.borrow();
+            list.get(index as usize)
+                .map(|e| format_step(e.step))
+                .unwrap_or_default()
+                .into()
+        });
+    }
+
+    // Приращение по умолчанию: проверить, запомнить и занести в SQL. Пустая строка — успех.
+    {
+        let (w, en) = (app.as_weak(), entries.clone());
+        app.on_tag_step_save(move |index, text| -> SharedString {
+            let mut list = en.borrow_mut();
+            let Some(entry) = list.get_mut(index as usize) else {
+                return "строка не найдена".into();
+            };
+            if !entry.is_delta() {
+                return "шаг задаётся только для пары «+ / -»".into();
+            }
+            let step = match text.trim().replace(',', ".").parse::<f64>() {
+                Ok(v) if v.is_finite() && v > 0.0 && v <= 100_000.0 => (v * 1000.0).round() / 1000.0,
+                _ => return "введите положительное число, например 5 или 2,5".into(),
+            };
+            entry.step = step;
+            let keys = entry.keys.clone();
+            if let Err(error) = repository::save_step(&keys, step) {
+                crate::historian::log("ERROR", &format!("Не удалось сохранить шаг приращения: {error}"));
+                return format!("ошибка записи в SQL: {error}").into();
+            }
+            crate::historian::log("INFO", &format!("Приращение по умолчанию {} для {}", format_step(step), keys[0]));
+            if let Some(ui) = w.upgrade() {
+                ui.set_tags_status(format!("Приращение по умолчанию: {} %", format_step(step)).into());
+            }
+            "".into()
+        });
+    }
+
     // Сохранить
     {
         let (w, en) = (app.as_weak(), entries.clone());
@@ -638,6 +695,7 @@ pub fn wire_tag_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                         value_mode: mode,
                         link_key: e.link_to.clone().unwrap_or_default(),
                         link_mode: if e.is_delta() { e.link_mode.clone() } else { "auto".to_string() },
+                        step: e.step,
                     });
                 }
             }

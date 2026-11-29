@@ -290,6 +290,10 @@ IF COL_LENGTH(N'dbo.CommandBindings', N'PairMode') IS NULL
 ALTER TABLE dbo.CommandBindings ADD PairMode NVARCHAR(8) NOT NULL
 CONSTRAINT DF_CommandBindings_PairMode DEFAULT (N'auto') WITH VALUES;
 
+IF COL_LENGTH(N'dbo.CommandBindings', N'Step') IS NULL
+ALTER TABLE dbo.CommandBindings ADD Step DECIMAL(9,3) NOT NULL
+CONSTRAINT DF_CommandBindings_Step DEFAULT (5) WITH VALUES;
+
 IF COL_LENGTH(N'dbo.CommandResults', N'ValueMode') IS NULL
 ALTER TABLE dbo.CommandResults ADD ValueMode NVARCHAR(8) NOT NULL
 CONSTRAINT DF_CommandResults_ValueMode DEFAULT (N'bit') WITH VALUES;
@@ -1033,6 +1037,7 @@ pub struct SavedBinding {
     pub split: bool,
     pub link_key: String,
     pub link_mode: String,
+    pub step: f64,
 }
 
 pub struct TagSource {
@@ -1063,6 +1068,7 @@ pub struct TagBinding {
     pub value_mode: &'static str,
     pub link_key: String,
     pub link_mode: String,
+    pub step: f64,
 }
 
 fn vtype_to_str(vtype: i32) -> &'static str {
@@ -1152,7 +1158,8 @@ pub fn load_tag_sources() -> Result<Vec<TagSource>, Box<dyn Error>> {
                 MAX(CASE WHEN b.CmdKey IS NULL THEN 0 ELSE 1 END), \
                 ISNULL(MAX(b.ValueType), N''), ISNULL(MAX(CAST(b.Active AS INT)), 1), \
                 ISNULL(MAX(b.[Role]), N''), ISNULL(MAX(b.ResultKey), N''), ISNULL(MAX(b.PairMode), N'auto'), \
-                ISNULL(MAX(b.LinkKey), N''), ISNULL(MAX(b.LinkMode), N'auto') \
+                ISNULL(MAX(b.LinkKey), N''), ISNULL(MAX(b.LinkMode), N'auto'), \
+                CONVERT(NVARCHAR(32), ISNULL(MAX(b.Step), 5)) \
          FROM dbo.CommandPool AS p \
          LEFT JOIN dbo.CommandBindings AS b ON b.CmdKey = p.CmdKey \
          WHERE p.Rang = 0 \
@@ -1171,6 +1178,7 @@ pub fn load_tag_sources() -> Result<Vec<TagSource>, Box<dyn Error>> {
             let pair_mode = read_string(&mut row, 9)?;
             let link_key = read_string(&mut row, 10)?;
             let link_mode = read_string(&mut row, 11)?;
+            let step_text = read_string(&mut row, 12)?;
             let binding = has_binding.then(|| SavedBinding {
                 vtype: vtype_from_str(&saved_type).unwrap_or(0),
                 active,
@@ -1179,6 +1187,7 @@ pub fn load_tag_sources() -> Result<Vec<TagSource>, Box<dyn Error>> {
                 split: pair_mode.trim().eq_ignore_ascii_case("split"),
                 link_key,
                 link_mode: link_mode.trim().to_lowercase(),
+                step: step_text.trim().replace(',', ".").parse::<f64>().unwrap_or(5.0),
             });
             rows.push(TagSource { cmd_key, phrase, has_slot, binding });
         }
@@ -1210,15 +1219,16 @@ pub fn save_tag_bindings(items: &[TagBinding]) -> Result<(usize, usize), Box<dyn
             let pair_mode = bind_text(if item.split { "split" } else { "auto" });
             let link_key = bind_text(&item.link_key);
             let link_mode = bind_text(&item.link_mode);
+            let step = item.step;
             let active = i32::from(item.active);
 
             connection.execute("DELETE FROM dbo.CommandBindings WHERE CmdKey = ?", (&key,))?;
             connection.execute(
-                "INSERT INTO dbo.CommandBindings (CmdKey, TagName, ValueType, Active, [Role], ResultKey, PairMode, LinkKey, LinkMode) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (&key, &tag, &vtype, &active, &role, &result_key, &pair_mode, &link_key, &link_mode),
+                "INSERT INTO dbo.CommandBindings (CmdKey, TagName, ValueType, Active, [Role], ResultKey, PairMode, LinkKey, LinkMode, Step) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (&key, &tag, &vtype, &active, &role, &result_key, &pair_mode, &link_key, &link_mode, &step),
             )?;
-            
+
             if item.role != "neg" {
                 tags += 1;
                 if item.active {
@@ -1266,4 +1276,21 @@ pub fn save_tag_bindings(items: &[TagBinding]) -> Result<(usize, usize), Box<dyn
             Err(error)
         }
     }
+}
+/// Сразу заносит шаг приращения в привязки команд пары (обе строки: «+» и «−»).
+pub fn save_step(keys: &[String], step: f64) -> Result<(), Box<dyn Error>> {
+    let Some(connection) = CONNECTION.get() else {
+        return Err("SQL connection is not initialized".into());
+    };
+    let connection = connection
+        .lock()
+        .map_err(|_| "SQL connection lock poisoned")?;
+    for key in keys {
+        let cmd_key = bind_text(key);
+        connection.execute(
+            "UPDATE dbo.CommandBindings SET Step = ? WHERE CmdKey = ?",
+            (&step, &cmd_key),
+        )?;
+    }
+    Ok(())
 }
