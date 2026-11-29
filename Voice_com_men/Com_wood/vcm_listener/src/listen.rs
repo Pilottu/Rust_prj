@@ -91,25 +91,25 @@ impl Pipeline {
             .unwrap_or_else(|| format!("команда {cmd_key}"))
     }
 
-      /// Принятая команда -> dbo.CommandResults (её читает OPC-сервер).
+    /// Принятая команда -> dbo.CommandResults (её читает OPC-сервер).
     fn publish_result(&mut self, cmd_key: &str, number: Option<u32>) {
         if !self.opc.enabled {
             return;
         }
         let phrase = self.reference_of(cmd_key);
-        let bit_on = !results::is_off_command(&phrase, &self.opc.off_words);
-        match results::write_result(&self.sql, cmd_key, number, &phrase, bit_on) {
+        match results::write_result(&self.sql, cmd_key, number, &phrase, self.opc.default_step) {
             Ok(Some(written)) => {
-                let what = if written.value_type == "bit" {
-                    format!("bit = {}", u8::from(written.bit_on))
-                } else {
-                    written.value_type.clone()
+                let what = match written.mode.as_str() {
+                    "bit" => format!("bit = {}", u8::from(written.bit_on)),
+                    "delta" => format!("приращение {:+}", written.value.unwrap_or(0.0)),
+                    "set" => format!("уставка {}", written.value.unwrap_or(0.0)),
+                    other => other.to_string(),
                 };
                 println!("  OPC: «{}» записано ({}), Seq {}", phrase, what, written.seq);
-                if written.value_type == "bit" && written.bit_on && self.opc.bit_reset_s > 0.0 {
+                if written.pulse && written.bit_on && self.opc.bit_reset_s > 0.0 {
                     results::schedule_bit_reset(
                         self.sql.clone(),
-                        cmd_key.to_string(),
+                        written.result_key.clone(),
                         written.seq,
                         Duration::from_secs_f32(self.opc.bit_reset_s),
                     );
@@ -119,7 +119,7 @@ impl Pipeline {
             Err(error) => println!("  OPC: ошибка записи в dbo.CommandResults: {error}"),
         }
     }
-    
+        
     /// Фраза не нам (нет кодового слова) или только кодовое слово: показываем одной строкой.
     fn print_skipped(&self, seconds: f32, texts: &[crate::engines::EngineText], note: &str) {
         let heard = texts.iter().map(|t| t.text.as_str()).find(|t| !t.is_empty()).unwrap_or("—");
