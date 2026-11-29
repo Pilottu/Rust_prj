@@ -78,13 +78,21 @@ fn split_parts(state: &AppState, cmd_key: &str, fallback: &str) -> Parts {
     if complete && !command.is_empty() {
         return Parts {
             verb: command.join(" "),
-            tail: object.into_iter().chain(place).collect::<Vec<_>>().join(" "),
+            tail: object
+                .into_iter()
+                .chain(place)
+                .collect::<Vec<_>>()
+                .join(" "),
             tail_key,
         };
     }
     let mut words = fallback.split_whitespace();
     let verb = words.next().unwrap_or("").to_string();
-    Parts { verb, tail: words.collect::<Vec<_>>().join(" "), tail_key }
+    Parts {
+        verb,
+        tail: words.collect::<Vec<_>>().join(" "),
+        tail_key,
+    }
 }
 
 #[derive(Clone)]
@@ -115,14 +123,21 @@ struct Raw {
 }
 
 fn build_entries(state: &AppState, sources: Vec<TagSource>, defs: &[PairDef]) -> Vec<Entry> {
-    let def_stems: Vec<(String, String)> =
-        defs.iter().map(|d| (stem_of(&d.plus), stem_of(&d.minus))).collect();
+    let def_stems: Vec<(String, String)> = defs
+        .iter()
+        .map(|d| (stem_of(&d.plus), stem_of(&d.minus)))
+        .collect();
     let mut raws: Vec<Raw> = sources
         .into_iter()
         .map(|src| {
             let parts = split_parts(state, &src.cmd_key, &src.phrase);
             let stem = stem_of(&parts.verb);
-            Raw { src, parts, stem, used: false }
+            Raw {
+                src,
+                parts,
+                stem,
+                used: false,
+            }
         })
         .collect();
 
@@ -146,7 +161,11 @@ fn build_entries(state: &AppState, sources: Vec<TagSource>, defs: &[PairDef]) ->
                 .as_ref()
                 .map(|b| b.role.clone())
                 .unwrap_or_default();
-            let (pos, neg) = if first_role == "neg" { (idxs[1], idxs[0]) } else { (idxs[0], idxs[1]) };
+            let (pos, neg) = if first_role == "neg" {
+                (idxs[1], idxs[0])
+            } else {
+                (idxs[0], idxs[1])
+            };
             let def = def_stems
                 .iter()
                 .position(|(p, m)| *p == raws[pos].stem && *m == raws[neg].stem);
@@ -163,7 +182,10 @@ fn build_entries(state: &AppState, sources: Vec<TagSource>, defs: &[PairDef]) ->
     for (i, raw) in raws.iter().enumerate() {
         let split = raw.src.binding.as_ref().map_or(false, |b| b.split);
         if !raw.used && !split {
-            groups.entry(raw.parts.tail_key.clone()).or_default().push(i);
+            groups
+                .entry(raw.parts.tail_key.clone())
+                .or_default()
+                .push(i);
         }
     }
     let mut auto_pairs: Vec<(usize, usize, Option<usize>)> = Vec::new();
@@ -173,8 +195,14 @@ fn build_entries(state: &AppState, sources: Vec<TagSource>, defs: &[PairDef]) ->
             if plus.is_empty() || minus.is_empty() {
                 continue;
             }
-            let p = idxs.iter().copied().find(|&i| !taken.contains(&i) && raws[i].stem == *plus);
-            let n = idxs.iter().copied().find(|&i| !taken.contains(&i) && raws[i].stem == *minus);
+            let p = idxs
+                .iter()
+                .copied()
+                .find(|&i| !taken.contains(&i) && raws[i].stem == *plus);
+            let n = idxs
+                .iter()
+                .copied()
+                .find(|&i| !taken.contains(&i) && raws[i].stem == *minus);
             if let (Some(p), Some(n)) = (p, n) {
                 taken.push(p);
                 taken.push(n);
@@ -237,21 +265,36 @@ fn build_entries(state: &AppState, sources: Vec<TagSource>, defs: &[PairDef]) ->
 fn sanitize_tag(text: &str) -> String {
     let cleaned: String = text
         .chars()
-        .map(|c| if matches!(c, '.' | '"' | '\\' | '/') { ' ' } else { c })
+        .map(|c| {
+            if matches!(c, '.' | '"' | '\\' | '/') {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     joined.trim_start_matches('_').chars().take(256).collect()
 }
 
-/// Хвост без глагола; если два разных тега получили одинаковое имя — добавляем глагол.
+fn base_name(e: &Entry) -> String {
+    let base = sanitize_tag(&e.tail);
+    if base.is_empty() {
+        sanitize_tag(&e.verbs[0])
+    } else {
+        base
+    }
+}
+
+/// Имена для окна: хвост без глагола.
+fn display_names(entries: &[Entry]) -> Vec<String> {
+    entries.iter().map(base_name).collect()
+}
+
+/// Имена тегов для SQL: хвост без глагола; если два разных тега получили одинаковое имя,
+/// добавляем глагол (KEPServer требует уникальных имён).
 fn tag_names(entries: &[Entry]) -> Vec<String> {
-    let bases: Vec<String> = entries
-        .iter()
-        .map(|e| {
-            let base = sanitize_tag(&e.tail);
-            if base.is_empty() { sanitize_tag(&e.verbs[0]) } else { base }
-        })
-        .collect();
+    let bases = display_names(entries);
     let mut count: HashMap<String, usize> = HashMap::new();
     for base in &bases {
         *count.entry(base.clone()).or_default() += 1;
@@ -268,16 +311,19 @@ fn tag_names(entries: &[Entry]) -> Vec<String> {
         })
         .collect()
 }
-
 fn can_join(list: &[Entry], i: usize) -> bool {
     !list[i].paired()
-        && list
-            .get(i + 1)
-            .map_or(false, |next| !next.paired() && next.tail_key == list[i].tail_key)
+        && list.get(i + 1).map_or(false, |next| {
+            !next.paired() && next.tail_key == list[i].tail_key
+        })
 }
 
 fn to_row(e: &Entry, name: &str, join: bool) -> TagRow {
-    let verb = if e.paired() { e.label.clone() } else { e.verbs[0].clone() };
+    let verb = if e.paired() {
+        e.label.clone()
+    } else {
+        e.verbs[0].clone()
+    };
     TagRow {
         cmd_key: e.keys[0].clone().into(),
         verb: verb.into(),
@@ -301,7 +347,7 @@ fn same(a: &TagRow, b: &TagRow) -> bool {
 
 /// Приводит строки модели в соответствие со списком (число строк должно совпадать).
 fn refresh_view(model: &VecModel<TagRow>, entries: &[Entry]) {
-    let names = tag_names(entries);
+    let names = display_names(entries);
     for (i, e) in entries.iter().enumerate() {
         let row = to_row(e, &names[i], can_join(entries, i));
         match model.row_data(i) {
@@ -320,7 +366,13 @@ pub fn wire_tag_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
 
     // Открыть окно
     {
-        let (w, m, s, en, df) = (app.as_weak(), model.clone(), state.clone(), entries.clone(), defs.clone());
+        let (w, m, s, en, df) = (
+            app.as_weak(),
+            model.clone(),
+            state.clone(),
+            entries.clone(),
+            defs.clone(),
+        );
         app.on_tags_open(move || {
             let ui = w.unwrap();
             let loaded = repository::load_pair_defs()
@@ -328,18 +380,23 @@ pub fn wire_tag_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             match loaded {
                 Ok((pair_defs, sources)) => {
                     let list = build_entries(&s.borrow(), sources, &pair_defs);
-                    let names = tag_names(&list);
+                    let names = display_names(&list);
                     let rows: Vec<TagRow> = (0..list.len())
                         .map(|i| to_row(&list[i], &names[i], can_join(&list, i)))
                         .collect();
                     let pairs = list.iter().filter(|e| e.paired()).count();
-                    ui.set_tags_status(format!("Строк: {}, из них пар: {}", list.len(), pairs).into());
+                    ui.set_tags_status(
+                        format!("Строк: {}, из них пар: {}", list.len(), pairs).into(),
+                    );
                     *df.borrow_mut() = pair_defs;
                     *en.borrow_mut() = list;
                     m.set_vec(rows);
                 }
                 Err(error) => {
-                    crate::historian::log("ERROR", &format!("Не удалось загрузить список тегов: {error}"));
+                    crate::historian::log(
+                        "ERROR",
+                        &format!("Не удалось загрузить список тегов: {error}"),
+                    );
                     en.borrow_mut().clear();
                     m.set_vec(Vec::<TagRow>::new());
                     ui.set_tags_status(format!("Ошибка: {error}").into());
@@ -383,7 +440,8 @@ pub fn wire_tag_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 .any(|d| stem_of(&d.plus) == stem_b && stem_of(&d.minus) == stem_a);
             let (pos, neg) = if reversed { (b, a) } else { (a, b) };
             let def = defs.iter().find(|d| {
-                stem_of(&d.plus) == stem_of(&pos.verbs[0]) && stem_of(&d.minus) == stem_of(&neg.verbs[0])
+                stem_of(&d.plus) == stem_of(&pos.verbs[0])
+                    && stem_of(&d.minus) == stem_of(&neg.verbs[0])
             });
             let (label, num) = def
                 .map(|d| (d.label.clone(), d.num))
@@ -427,7 +485,7 @@ pub fn wire_tag_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             };
             list[i] = make(0);
             list.insert(i + 1, make(1));
-            let names = tag_names(&list);
+            let names = display_names(&list);
             m.insert(i + 1, to_row(&list[i + 1], &names[i + 1], false));
             refresh_view(&m, &list);
         });
@@ -477,12 +535,14 @@ pub fn wire_tag_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 Ok((tags, active)) => {
                     crate::historian::log(
                         "INFO",
-                        &format!("Теги OPC сохранены: тегов={tags}, в работе={active}"),
+                        &format!("Тэги OPC сохранены: тэгов={tags}, в работе={active}"),
                     );
-                    ui.set_tags_status(format!("Сохранено: тегов {tags}, в работе {active}").into());
+                    ui.set_tags_status(
+                        format!("Сохранено: тэгов {tags}, в работе {active}").into(),
+                    );
                 }
                 Err(error) => {
-                    crate::historian::log("ERROR", &format!("Не удалось сохранить теги: {error}"));
+                    crate::historian::log("ERROR", &format!("Не удалось сохранить тэги: {error}"));
                     ui.set_tags_status(format!("Ошибка сохранения: {error}").into());
                 }
             }

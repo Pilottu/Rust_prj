@@ -43,7 +43,7 @@ export component TagDialog inherits Rectangle {
     TouchArea { }
 
     Rectangle {
-        width: Math.min(1100px, root.width - 60px);
+        width: root.width - 40px;
         height: root.height - 100px;
         x: (root.width - self.width) / 2;
         y: 50px;
@@ -57,7 +57,7 @@ export component TagDialog inherits Rectangle {
             spacing: 10px;
 
             Text {
-                text: "Теги OPC: команды 0-го ранга";
+                text: "Тэги OPC";
                 color: #ffd700;
                 font-size: 16px;
                 font-weight: 700;
